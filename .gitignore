@@ -1,0 +1,4 @@
+dist/
+*.apk
+!*.built.apk
+.DS_Store

@@ -1,0 +1,55 @@
+name: build-apk
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - 'dist/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 准备 apk-tools 3.x
+        run: |
+          curl -fsSL -o /tmp/apk.apk https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64/apk-tools-static-3.0.13-r0.apk
+          tar -xzf /tmp/apk.apk -C /tmp
+          /tmp/sbin/apk.static --version
+
+      - name: 打 apk 包
+        run: |
+          chmod +x build.sh
+          APKCMD=/tmp/sbin/apk.static ./build.sh
+          ls -l dist/
+          sha256sum dist/*.apk | tee dist/SHA256SUMS
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: luci-app-openwrt-filemanager-apk
+          path: |
+            dist/*.apk
+            dist/SHA256SUMS
+
+      - name: 发布 Release（附带 apk）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.1
+          name: v1.0.1
+          body: |
+            OpenWrt 25.12+（apk 包管理器）LuCI 文件管理器：左侧目录树 + 右侧内容栏。
+
+            安装：
+            ```sh
+            apk add --allow-untrusted luci-app-openwrt-filemanager-1.0.1.apk
+            /etc/init.d/rpcd restart
+            ```
+          files: |
+            dist/*.apk
+            dist/SHA256SUMS

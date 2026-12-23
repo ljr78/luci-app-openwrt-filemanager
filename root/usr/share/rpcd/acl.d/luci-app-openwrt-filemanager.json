@@ -1,0 +1,15 @@
+{
+	"luci-app-openwrt-filemanager": {
+		"description": "Grant access to OpenWrt file manager (rpcd plugin)",
+		"read": {
+			"ubus": {
+				"openwrt_filemanager": [ "*" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"openwrt_filemanager": [ "*" ]
+			}
+		}
+	}
+}

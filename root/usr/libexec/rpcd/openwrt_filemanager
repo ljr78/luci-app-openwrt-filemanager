@@ -1,0 +1,517 @@
+#!/usr/bin/ucode
+/*
+ * OpenWrt 文件管理 —— rpcd 后端
+ *
+ * 由 rpcd 以 root 身份执行，因此不受 LuCI 的 ubus file 白名单限制，
+ * 可以像 SSH 登录一样管理整台路由器的文件系统。
+ *
+ * 协议：rpcd 插件约定
+ *   openwrt_filemanager list           -> 打印方法签名 JSON
+ *   openwrt_filemanager call <method>  -> 从 stdin 读入请求 JSON，打印结果 JSON
+ */
+'use strict';
+
+let fs = require('fs');
+
+const METHODS = {
+	list:   { path: 'string' },
+	stat:   { path: 'string' },
+	read:   { path: 'string', offset: 'integer', limit: 'integer' },
+	write:  { path: 'string', data: 'string', offset: 'integer', mode: 'string' },
+	mkdir:  { path: 'string' },
+	remove: { path: 'string' },
+	rename: { from: 'string', to: 'string' },
+	copy:   { from: 'string', to: 'string' },
+	chmod:  { path: 'string', mode: 'string' },
+	archive:{ path: 'string' },
+	df:     { },
+	sysinfo:{ }
+};
+
+/* ------------------------------------------------------------------ 工具 */
+
+function ok(extra) {
+	let r = { ok: 1 };
+	if (extra)
+		for (let k in extra)
+			r[k] = extra[k];
+	return r;
+}
+
+function fail(msg) {
+	return { ok: 0, error: (msg == null ? '未知错误' : '' + msg) };
+}
+
+function trim(s) {
+	return (type(s) == 'string') ? ltrim(rtrim(s)) : '';
+}
+
+function norm(p) {
+	if (type(p) != 'string' || length(p) == 0)
+		return '/';
+
+	let parts = [];
+	for (let s in split(p, '/')) {
+		if (length(s) == 0 || s == '.')
+			continue;
+		if (s == '..') {
+			if (length(parts))
+				pop(parts);
+			continue;
+		}
+		push(parts, s);
+	}
+	return '/' + join('/', parts);
+}
+
+function join_path(dir, name) {
+	return (dir == '/') ? ('/' + name) : (dir + '/' + name);
+}
+
+function perm_string(mode) {
+	let s = '';
+	let bits = [ 0400, 0200, 0100, 0040, 0020, 0010, 0004, 0002, 0001 ];
+	let chars = [ 'r', 'w', 'x', 'r', 'w', 'x', 'r', 'w', 'x' ];
+	for (let i = 0; i < 9; i++)
+		s += (mode & bits[i]) ? chars[i] : '-';
+	if (mode & 04000) s = 's' + substr(s, 1);
+	if (mode & 02000) s = substr(s, 0, 4) + 's' + substr(s, 6);
+	if (mode & 01000) s = substr(s, 0, 7) + ((mode & 0001) ? 't' : 'T');
+	return s;
+}
+
+function type_char(t) {
+	if (t == 'directory') return 'd';
+	if (t == 'link') return 'l';
+	if (t == 'char') return 'c';
+	if (t == 'block') return 'b';
+	if (t == 'fifo') return 'p';
+	if (t == 'socket') return 's';
+	return '-';
+}
+
+function describe(path, name) {
+	let st = fs.lstat(path);
+	if (!st)
+		return null;
+
+	let e = {
+		name: name,
+		path: path,
+		type: st.type,
+		size: st.size,
+		mode: st.mode,
+		perm: type_char(st.type) + perm_string(st.mode),
+		uid: st.uid,
+		gid: st.gid,
+		mtime: st.mtime
+	};
+
+	if (st.type == 'link') {
+		let tgt = fs.readlink(path);
+		e.target = tgt;
+		let dst = fs.stat(path);
+		e.linkdir = (dst != null && dst.type == 'directory');
+	}
+
+	return e;
+}
+
+function rmrf(path) {
+	let st = fs.lstat(path);
+	if (!st)
+		return true;
+
+	if (st.type == 'directory') {
+		let names = fs.lsdir(path);
+		if (names)
+			for (let n in names)
+				if (!rmrf(join_path(path, n)))
+					return false;
+		return fs.rmdir(path);
+	}
+
+	return fs.unlink(path);
+}
+
+function copy_tree(src, dst) {
+	let st = fs.lstat(src);
+	if (!st)
+		return '源文件不存在';
+
+	if (st.type == 'directory') {
+		if (!fs.stat(dst) && !fs.mkdir(dst, st.mode & 07777))
+			return '无法创建目录 ' + dst;
+		let names = fs.lsdir(src) || [];
+		for (let n in names) {
+			let r = copy_tree(join_path(src, n), join_path(dst, n));
+			if (r)
+				return r;
+		}
+		return null;
+	}
+
+	if (st.type == 'link')
+		return fs.symlink(fs.readlink(src), dst) ? null : '无法创建符号链接';
+
+	let in_h = fs.open(src, 'r');
+	if (!in_h)
+		return '无法读取 ' + src;
+	let out_h = fs.open(dst, 'w');
+	if (!out_h) {
+		in_h.close();
+		return '无法写入 ' + dst;
+	}
+
+	let buf;
+	while (true) {
+		buf = in_h.read(65536);
+		if (buf == null || length(buf) == 0)
+			break;
+		let wrote = 0;
+		while (wrote < length(buf)) {
+			let n = out_h.write(substr(buf, wrote));
+			if (!n || n <= 0)
+				break;
+			wrote += n;
+		}
+	}
+	in_h.close();
+	out_h.close();
+	fs.chmod(dst, st.mode & 07777);
+	return null;
+}
+
+function sh_quote(s) {
+	return "'" + replace(s, "'", "'\\''") + "'";
+}
+
+/* -------------------------------------------------------------- 各方法实现 */
+
+function do_list(req) {
+	let path = norm(req.path);
+	let st = fs.stat(path);
+	if (!st)
+		return fail('无法访问目录 ' + path + (fs.error() ? ' (' + fs.error() + ')' : ''));
+	if (st.type != 'directory')
+		return fail('不是目录：' + path);
+
+	let names = fs.lsdir(path);
+	if (names == null)
+		return fail('无法读取目录（权限不足）：' + path);
+
+	let entries = [];
+	for (let n in names) {
+		if (n == '.' || n == '..')
+			continue;
+		let e = describe(join_path(path, n), n);
+		if (e)
+			push(entries, e);
+	}
+
+	return ok({ path: path, entries: entries });
+}
+
+function do_stat(req) {
+	let path = norm(req.path);
+	let e = describe(path, fs.basename(path));
+	if (!e)
+		return fail('无法访问 ' + path);
+	return ok({ entry: e });
+}
+
+function do_read(req) {
+	let path = norm(req.path);
+	let off = int(req.offset) || 0;
+	let lim = int(req.limit) || 262144;
+
+	if (off < 0) off = 0;
+	if (lim <= 0 || lim > 2097152) lim = 262144;
+
+	let st = fs.stat(path);
+	if (!st)
+		return fail('文件不存在：' + path);
+	if (st.type != 'file')
+		return fail('不是普通文件：' + path);
+
+	let h = fs.open(path, 'r');
+	if (!h)
+		return fail('无法打开：' + path + (fs.error() ? ' (' + fs.error() + ')' : ''));
+
+	if (off > 0)
+		h.seek(off);
+
+	let buf = h.read(lim);
+	h.close();
+
+	if (buf == null)
+		buf = '';
+
+	let binary = false;
+	if (length(buf) > 0 && index(buf, '\0') >= 0)
+		binary = true;
+
+	return ok({
+		data: b64enc(buf),
+		size: st.size,
+		offset: off,
+		bytes: length(buf),
+		binary: binary,
+		eof: (off + length(buf)) >= st.size
+	});
+}
+
+function do_write(req) {
+	let path = norm(req.path);
+	let off = int(req.offset) || 0;
+	let buf = b64dec(req.data || '');
+
+	if (buf == null)
+		return fail('数据解码失败');
+
+	let dir = fs.dirname(path);
+	if (!fs.stat(dir))
+		return fail('目录不存在：' + dir);
+
+	let existed = (fs.stat(path) != null);
+	let h;
+
+	if (off == 0) {
+		h = fs.open(path, 'w');
+	}
+	else {
+		h = fs.open(path, 'r+');
+		if (!h)
+			h = fs.open(path, 'a');
+		if (h)
+			h.seek(off);
+	}
+
+	if (!h)
+		return fail('无法写入：' + path + (fs.error() ? ' (' + fs.error() + ')' : ''));
+
+	let wrote = 0;
+	while (wrote < length(buf)) {
+		let n = h.write(substr(buf, wrote));
+		if (!n || n <= 0)
+			break;
+		wrote += n;
+	}
+	h.close();
+
+	let mode = req.mode;
+	if (!existed && type(mode) == 'string' && length(mode) > 0) {
+		let m = int(mode, 8);
+		if (m > 0)
+			fs.chmod(path, m);
+	}
+
+	return ok({ path: path, bytes: wrote });
+}
+
+function do_mkdir(req) {
+	let path = norm(req.path);
+	if (fs.stat(path))
+		return fail('已存在：' + path);
+	if (!fs.mkdir(path, 0755))
+		return fail('创建目录失败：' + path + (fs.error() ? ' (' + fs.error() + ')' : ''));
+	fs.chmod(path, 0755);
+	return ok({ path: path });
+}
+
+function do_remove(req) {
+	let path = norm(req.path);
+	if (path == '/')
+		return fail('不能删除根目录');
+	if (!fs.lstat(path))
+		return fail('不存在：' + path);
+	if (!rmrf(path))
+		return fail('删除失败：' + path + (fs.error() ? ' (' + fs.error() + ')' : ''));
+	return ok({ path: path });
+}
+
+function do_rename(req) {
+	let from = norm(req.from);
+	let to = norm(req.to);
+
+	if (!fs.lstat(from))
+		return fail('不存在：' + from);
+	if (fs.lstat(to))
+		return fail('目标已存在：' + to);
+	if (!fs.rename(from, to)) {
+		/* 跨分区：退化为复制 + 删除 */
+		let err = copy_tree(from, to);
+		if (err)
+			return fail(err);
+		rmrf(from);
+	}
+	return ok({ from: from, to: to });
+}
+
+function do_copy(req) {
+	let from = norm(req.from);
+	let to = norm(req.to);
+
+	if (!fs.lstat(from))
+		return fail('不存在：' + from);
+	if (fs.lstat(to))
+		return fail('目标已存在：' + to);
+
+	let err = copy_tree(from, to);
+	if (err)
+		return fail(err);
+	return ok({ from: from, to: to });
+}
+
+function do_chmod(req) {
+	let path = norm(req.path);
+	let mode = int(req.mode, 8);
+
+	if (!fs.stat(path))
+		return fail('不存在：' + path);
+	if (mode <= 0 || mode > 07777)
+		return fail('权限值非法：' + req.mode);
+	if (!fs.chmod(path, mode))
+		return fail('修改权限失败' + (fs.error() ? ' (' + fs.error() + ')' : ''));
+	return ok({ path: path, mode: mode });
+}
+
+function do_df() {
+	let out = '';
+	let p = fs.popen('df -k / /overlay /tmp 2>/dev/null');
+	if (p) {
+		out = p.read('all') || '';
+		p.close();
+	}
+
+	let rows = [];
+	for (let line in split(out, '\n')) {
+		let f = match(line, /^(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)%\s+(\/\S*)$/);
+		if (!f)
+			continue;
+		push(rows, {
+			device: f[1],
+			size: int(f[2]) * 1024,
+			used: int(f[3]) * 1024,
+			avail: int(f[4]) * 1024,
+			pct: int(f[5]),
+			mount: f[6]
+		});
+	}
+
+	return ok({ filesystems: rows });
+}
+
+function do_sysinfo() {
+	let info = {
+		model: trim(fs.readfile('/tmp/sysinfo/model') || ''),
+		hostname: trim(fs.readfile('/proc/sys/kernel/hostname') || ''),
+		release: '',
+		version: '',
+		target: '',
+		kernel: '',
+		uptime: 0
+	};
+
+	let rel = fs.readfile('/etc/openwrt_release') || '';
+	for (let line in split(rel, '\n')) {
+		let m = match(line, /^([A-Z_]+)='(.*)'$/);
+		if (!m)
+			continue;
+		if (m[1] == 'DISTRIB_DESCRIPTION') info.release = m[2];
+		else if (m[1] == 'DISTRIB_RELEASE') info.version = m[2];
+		else if (m[1] == 'DISTRIB_TARGET') info.target = m[2];
+	}
+
+	let p = fs.popen('uname -r');
+	if (p) {
+		info.kernel = trim(p.read('all') || '');
+		p.close();
+	}
+
+	let up = trim(fs.readfile('/proc/uptime') || '');
+	if (length(up))
+		info.uptime = int(up);
+
+	return ok({ info: info });
+}
+
+
+function do_archive(req) {
+	let path = norm(req.path);
+	let st = fs.stat(path);
+	if (!st)
+		return fail('不存在：' + path);
+	if (st.type != 'directory')
+		return fail('只能打包目录');
+
+	let tmp = sprintf('/tmp/.ofm-%d.tar.gz', time());
+	let k = 0;
+	while (fs.stat(tmp) != null && k < 50) {
+		k++;
+		tmp = sprintf('/tmp/.ofm-%d-%d.tar.gz', time(), k);
+	}
+	let cmd = sprintf('tar -czf %s -C %s %s', sh_quote(tmp), sh_quote(fs.dirname(path)), sh_quote(fs.basename(path)));
+
+	let p = fs.popen(cmd);
+	let out = '';
+	if (p) {
+		out = p.read('all') || '';
+		p.close();
+	}
+
+	let t = fs.stat(tmp);
+	if (!t)
+		return fail('打包失败' + (length(trim(out)) ? '：' + trim(out) : ''));
+
+	return ok({ file: tmp, size: t.size, name: fs.basename(path) });
+}
+
+/* ------------------------------------------------------------------ 入口 */
+
+
+let arg = ARGV[0];
+
+if (arg == 'list') {
+	printf('%.J\n', METHODS);
+	exit(0);
+}
+
+if (arg != 'call')
+	exit(1);
+
+let method = ARGV[1];
+let req = {};
+
+try {
+	let raw = fs.stdin.read('all');
+	if (raw != null && length(raw) > 0)
+		req = json(raw);
+}
+catch (e) {
+	req = {};
+}
+
+let res;
+
+try {
+	if (method == 'list')          res = do_list(req);
+	else if (method == 'stat')     res = do_stat(req);
+	else if (method == 'read')     res = do_read(req);
+	else if (method == 'write')    res = do_write(req);
+	else if (method == 'mkdir')    res = do_mkdir(req);
+	else if (method == 'remove')   res = do_remove(req);
+	else if (method == 'rename')   res = do_rename(req);
+	else if (method == 'copy')     res = do_copy(req);
+	else if (method == 'chmod')    res = do_chmod(req);
+	else if (method == 'archive')  res = do_archive(req);
+	else if (method == 'df')       res = do_df();
+	else if (method == 'sysinfo')  res = do_sysinfo();
+	else                           res = fail('未知方法：' + method);
+}
+catch (e) {
+	res = fail('内部错误：' + e);
+}
+
+printf('%.J\n', res);
+exit(0);
